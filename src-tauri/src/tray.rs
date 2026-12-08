@@ -31,9 +31,7 @@ const MAX_MENU_TASKS: usize = 6;
 /// 文件名太长会把菜单撑得难看，按字符截断
 const MAX_LABEL_CHARS: usize = 28;
 
-/// 速度是一直流动的数字，而进度事件 250ms 就来一次。原生菜单重建、菜单栏
-/// 文字跳动都吃不消这个频率，所以速度最多 1 秒刷一次；增删任务、状态切换
-/// 这类结构变化不受限，立刻重画。
+// 进度每 250ms 推送一次，速度文案最多每秒更新一次，任务状态变化不节流。
 const SPEED_REFRESH: Duration = Duration::from_millis(1_000);
 
 /// 36×36 的 2x 模板图，由 icons/tray/tray-template.svg 按矢量渲染：字形与应用
@@ -78,16 +76,16 @@ impl Entry {
     }
 }
 
-/// 上一次真正画出去的内容：菜单各项的文案 + 菜单栏标题。
-/// 两者都没变就不碰原生控件，避免无意义的重建。
 struct Painted {
-    labels: Vec<String>,
+    labels: Vec<(String, String)>,
     title: String,
+    tooltip: String,
     at: Instant,
 }
 
 pub struct TrayState {
     icon: TrayIcon,
+    menu: Menu<tauri::Wry>,
     enabled: AtomicBool,
     /// 关闭主窗口时是缩到状态栏，还是直接退出
     close_to_tray: AtomicBool,
@@ -113,12 +111,14 @@ impl TrayState {
             builder = builder.icon_as_template(true);
         }
         let icon = builder.build(app)?;
+        let menu = build_menu(app, &entries)?;
         icon.set_tooltip(Some(tooltip(&entries, true)))?;
-        icon.set_menu(Some(build_menu(app, &entries)?))?;
+        icon.set_menu(Some(menu.clone()))?;
         icon.set_visible(false)?;
 
         let tray = Self {
             icon,
+            menu,
             enabled: AtomicBool::new(false),
             close_to_tray: AtomicBool::new(true),
             show_speed: AtomicBool::new(true),
@@ -126,6 +126,7 @@ impl TrayState {
             painted: Mutex::new(Painted {
                 labels: Vec::new(),
                 title: String::new(),
+                tooltip: String::new(),
                 at: Instant::now(),
             }),
         };
@@ -135,7 +136,7 @@ impl TrayState {
         Ok(tray)
     }
 
-    /// 前端设置的开关；开启时按当前任务列表重建菜单，关掉就整颗隐藏
+    /// 前端设置的开关；开启时同步当前任务列表，关掉就整颗隐藏
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         self.enabled.store(enabled, Ordering::Relaxed);
         self.icon
@@ -150,6 +151,7 @@ impl TrayState {
             let mut painted = self.painted.lock().unwrap();
             painted.labels.clear();
             painted.title.clear();
+            painted.tooltip.clear();
         }
         Ok(())
     }
@@ -187,50 +189,64 @@ impl TrayState {
         self.paint(structural);
     }
 
-    /// 把当前列表画到原生控件上。`structural` 为真（增删、改名、换状态）时
-    /// 立刻重画；只有速度在变的，等 `SPEED_REFRESH` 那一拍。
     fn paint(&self, structural: bool) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let app = self.icon.app_handle().clone();
+        // 多个任务并发推送进度，原生菜单的增删和文案更新必须串行执行。
+        if let Err(err) = self.icon.app_handle().run_on_main_thread(move || {
+            app.state::<Self>().paint_on_main_thread(structural);
+        }) {
+            eprintln!("调度状态栏更新失败：{err}");
+        }
+    }
+
+    fn paint_on_main_thread(&self, structural: bool) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
 
         let entries = self.entries.lock().unwrap().clone();
-        let labels: Vec<String> = entries.iter().map(menu_label).collect();
+        let labels = task_menu_labels(&entries);
         let show_speed = self.show_speed.load(Ordering::Relaxed);
         let title = tray_title(&entries, show_speed);
-
-        {
-            let mut painted = self.painted.lock().unwrap();
-            if painted.labels == labels && painted.title == title {
-                return;
-            }
-            if !structural && painted.at.elapsed() < SPEED_REFRESH {
-                return;
-            }
-            painted.labels = labels;
-            painted.title = title.clone();
-            painted.at = Instant::now();
+        let tooltip = tooltip(&entries, show_speed);
+        let mut painted = self.painted.lock().unwrap();
+        if painted.labels == labels && painted.title == title && painted.tooltip == tooltip {
+            return;
+        }
+        if !structural && painted.at.elapsed() < SPEED_REFRESH {
+            return;
         }
 
-        match build_menu(self.icon.app_handle(), &entries) {
-            Ok(menu) => {
-                if let Err(err) = self.icon.set_menu(Some(menu)) {
-                    eprintln!("更新状态栏菜单失败：{err}");
-                }
+        if painted.labels != labels {
+            match update_task_menu(&self.menu, &labels) {
+                Ok(()) => painted.labels = labels,
+                Err(err) => eprintln!("更新状态栏菜单失败：{err}"),
             }
-            Err(err) => eprintln!("构建状态栏菜单失败：{err}"),
         }
 
-        // 菜单栏标题只有 macOS 有；Windows 的通知区域放不下文字，靠 tooltip
-        #[cfg(target_os = "macos")]
-        {
-            let title = if title.is_empty() { None } else { Some(title) };
-            if let Err(err) = self.icon.set_title(title) {
+        if painted.title != title {
+            #[cfg(target_os = "macos")]
+            if let Err(err) = self.icon.set_title(if title.is_empty() {
+                None
+            } else {
+                Some(title.as_str())
+            }) {
                 eprintln!("更新菜单栏速度失败：{err}");
+                return;
             }
+            painted.title = title;
         }
 
-        let _ = self.icon.set_tooltip(Some(tooltip(&entries, show_speed)));
+        if painted.tooltip != tooltip {
+            match self.icon.set_tooltip(Some(&tooltip)) {
+                Ok(()) => painted.tooltip = tooltip,
+                Err(err) => eprintln!("更新状态栏提示失败：{err}"),
+            }
+        }
+        painted.at = Instant::now();
     }
 }
 
@@ -256,39 +272,64 @@ fn apply(entries: &mut Vec<Entry>, view: &TaskView) -> bool {
     }
 }
 
-fn build_menu(app: &AppHandle, active: &[Entry]) -> tauri::Result<Menu<tauri::Wry>> {
-    let mut builder = MenuBuilder::new(app);
-
+fn task_menu_labels(active: &[Entry]) -> Vec<(String, String)> {
+    let mut labels: Vec<_> = active
+        .iter()
+        .take(MAX_MENU_TASKS)
+        .map(|entry| (format!("{TASK_PREFIX}{}", entry.id), menu_label(entry)))
+        .collect();
     if active.is_empty() {
-        builder = builder.item(&MenuItem::with_id(
-            app,
-            MENU_EMPTY,
-            "没有进行中的任务",
-            false,
-            None::<&str>,
-        )?);
-    } else {
-        for entry in active.iter().take(MAX_MENU_TASKS) {
-            builder = builder.item(&MenuItem::with_id(
-                app,
-                format!("{TASK_PREFIX}{}", entry.id),
-                menu_label(entry),
-                true,
-                None::<&str>,
-            )?);
-        }
-        if active.len() > MAX_MENU_TASKS {
-            builder = builder.item(&MenuItem::with_id(
-                app,
-                MENU_EMPTY,
-                format!("还有 {} 个进行中…", active.len() - MAX_MENU_TASKS),
-                false,
-                None::<&str>,
-            )?);
+        labels.push((MENU_EMPTY.to_string(), "没有进行中的任务".to_string()));
+    } else if active.len() > MAX_MENU_TASKS {
+        labels.push((
+            MENU_EMPTY.to_string(),
+            format!("还有 {} 个进行中…", active.len() - MAX_MENU_TASKS),
+        ));
+    }
+    labels
+}
+
+fn update_task_menu(menu: &Menu<tauri::Wry>, labels: &[(String, String)]) -> tauri::Result<()> {
+    for item in menu.items()? {
+        let id = item.id().as_ref();
+        if (id.starts_with(TASK_PREFIX) || id == MENU_EMPTY)
+            && !labels.iter().any(|(next_id, _)| next_id == id)
+        {
+            menu.remove(&item)?;
         }
     }
 
-    builder
+    for (index, (id, label)) in labels.iter().enumerate() {
+        if let Some(item) = menu.get(id).and_then(|item| item.as_menuitem().cloned()) {
+            if menu
+                .items()?
+                .get(index)
+                .map(|current| current.id() == item.id())
+                != Some(true)
+            {
+                menu.remove(&item)?;
+                menu.insert(&item, index)?;
+            }
+            // 保留原生菜单项，避免速度变化打断菜单的鼠标跟踪。
+            if item.text()? != *label {
+                item.set_text(label)?;
+            }
+        } else {
+            let item = MenuItem::with_id(
+                menu.app_handle(),
+                id.clone(),
+                label,
+                id != MENU_EMPTY,
+                None::<&str>,
+            )?;
+            menu.insert(&item, index)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_menu(app: &AppHandle, active: &[Entry]) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = MenuBuilder::new(app)
         .separator()
         .item(&MenuItem::with_id(
             app,
@@ -313,7 +354,9 @@ fn build_menu(app: &AppHandle, active: &[Entry]) -> tauri::Result<Menu<tauri::Wr
             true,
             None::<&str>,
         )?)
-        .build()
+        .build()?;
+    update_task_menu(&menu, &task_menu_labels(active))?;
+    Ok(menu)
 }
 
 fn handle_menu(app: &AppHandle, event: MenuEvent) {
@@ -512,6 +555,51 @@ mod tests {
             menu_label(&entry("debian.iso", TaskStatus::Probing, 0)),
             "debian.iso · 解析中"
         );
+    }
+
+    #[test]
+    fn speed_and_status_updates_keep_menu_item_ids() {
+        let downloading = task_menu_labels(&[entry("a", TaskStatus::Downloading, 1_000)]);
+        let faster = task_menu_labels(&[entry("a", TaskStatus::Downloading, 2_000)]);
+        let queued = task_menu_labels(&[entry("a", TaskStatus::Queued, 0)]);
+        assert_eq!(downloading[0].0, faster[0].0);
+        assert_eq!(downloading[0].0, queued[0].0);
+        assert_ne!(downloading[0].1, faster[0].1);
+        assert_ne!(downloading[0].1, queued[0].1);
+    }
+
+    #[test]
+    fn menu_labels_include_task_identity_even_when_text_matches() {
+        let first = entry("same.zip", TaskStatus::Downloading, 1_000);
+        let mut replacement = first.clone();
+        replacement.id = "replacement".to_string();
+        let before = task_menu_labels(&[first]);
+        let after = task_menu_labels(&[replacement]);
+        assert_eq!(before[0].1, after[0].1);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn task_menu_labels_handle_empty_and_overflow() {
+        assert_eq!(
+            task_menu_labels(&[]),
+            vec![(MENU_EMPTY.to_string(), "没有进行中的任务".to_string())]
+        );
+        let active: Vec<_> = (0..MAX_MENU_TASKS + 2)
+            .map(|index| entry(&index.to_string(), TaskStatus::Downloading, 1_000))
+            .collect();
+        let visible = task_menu_labels(&active);
+        assert_eq!(visible.len(), MAX_MENU_TASKS + 1);
+        assert_eq!(visible[0].0, "tray-task:0");
+        assert_eq!(visible[MAX_MENU_TASKS].0, MENU_EMPTY);
+        assert_eq!(visible[MAX_MENU_TASKS].1, "还有 2 个进行中…");
+        assert_eq!(
+            task_menu_labels(&active[..MAX_MENU_TASKS]).len(),
+            MAX_MENU_TASKS
+        );
+        let removed_first = task_menu_labels(&active[1..]);
+        assert_eq!(removed_first[0].0, "tray-task:1");
+        assert_eq!(removed_first[MAX_MENU_TASKS].1, "还有 1 个进行中…");
     }
 
     #[test]
